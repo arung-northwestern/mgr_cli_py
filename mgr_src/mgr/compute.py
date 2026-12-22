@@ -6523,33 +6523,56 @@ def pad_periodic(arr):
     return np.pad(arr, 1, mode='wrap')
 
 def check_percolation_periodic(distance_grid, threshold):
+    """Return True if void voxels above threshold form a periodically infinite (winding) network.
+
+    Components are labelled inside the cell (no halo), then stitched across opposite faces
+    while tracking the cell-image offset of each component. A component that returns to
+    itself at a different image offset winds around the torus. This is independent of where
+    the cell origin sits, unlike matching one label on opposite faces of a halo-padded grid
+    (the halo copies are not tied to the real boundary voxels, so a channel cut by the
+    cell origin was missed).
+    """
     import numpy as np
+    from collections import deque
     from scipy.ndimage import label, generate_binary_structure
-    # Create a binary grid where True represents void space
+
     binary_grid = distance_grid > threshold
-    
-    # Pad the binary grid with periodic boundaries
-    padded_grid = pad_periodic(binary_grid)
-    
-    # Create a structure for 3D connectivity
-    structure = generate_binary_structure(3, 1)
-    
-    # Label connected components
-    labeled, _ = label(padded_grid, structure=structure)
-    
-    # Remove padding
-    labeled = labeled[1:-1, 1:-1, 1:-1]
-    
-    # Check percolation in all three directions
+    labeled, n_labels = label(binary_grid, structure=generate_binary_structure(3, 1))
+    if n_labels == 0:
+        return False
+
+    # adjacency over components: (neighbor, axis, sign) meaning image offset += sign * e_axis
+    adj = {}
     for axis in range(3):
-        # Get unique labels on opposite faces
-        face1 = set(np.unique(labeled.take(0, axis=axis)))
-        face2 = set(np.unique(labeled.take(-1, axis=axis)))
-        
-        # Check if any label (except 0) appears on both faces
-        if len(face1.intersection(face2) - {0}) > 0:
-            return True
-    
+        last = labeled.take(-1, axis=axis).ravel()
+        first = labeled.take(0, axis=axis).ravel()
+        both = (last > 0) & (first > 0)
+        if not both.any():
+            continue
+        pairs = np.unique(np.stack([last[both], first[both]], axis=1), axis=0)
+        for u, v in pairs.tolist():
+            if u == v:
+                return True  # component touches itself across the boundary
+            adj.setdefault(u, []).append((v, axis, 1))
+            adj.setdefault(v, []).append((u, axis, -1))
+
+    offset = {}
+    for root in adj:
+        if root in offset:
+            continue
+        offset[root] = (0, 0, 0)
+        queue = deque([root])
+        while queue:
+            u = queue.popleft()
+            for v, axis, sign in adj[u]:
+                new = list(offset[u])
+                new[axis] += sign
+                new = tuple(new)
+                if v not in offset:
+                    offset[v] = new
+                    queue.append(v)
+                elif offset[v] != new:
+                    return True  # closed loop with nonzero net image shift
     return False
 
 def find_pore_limiting_radius(distance_grid):
@@ -6958,6 +6981,27 @@ def solve_poisson_spectral_gpu(atoms, grid_spacing=0.2, epsilon_r=1.0):
     print(f"  Mean: {cp.mean(phi):.2e}")
     
     return phi, grid_shape, cell
+def unit_cell_mass_g(mat_atoms):
+    """Mass of one unit cell in grams, ignoring periodic copies of atoms.
+
+    ``update_with_covalent_bonds`` appends copies of boundary atoms so that bonds crossing the
+    cell can be drawn. Counting them inflates the mass and deflates every per-gram value.
+    """
+    import numpy as np
+    from scipy.constants import atomic_mass
+    from scipy.spatial import cKDTree
+
+    frac = mat_atoms.get_scaled_positions(wrap=False) % 1.0
+    frac[frac >= 1.0] = 0.0  # tiny negative values wrap to exactly 1.0
+    lengths = mat_atoms.cell.lengths()
+    pairs = cKDTree(frac * lengths, boxsize=lengths).query_pairs(1e-2, output_type="ndarray")
+    numbers = mat_atoms.get_atomic_numbers()
+    pairs = pairs[numbers[pairs[:, 0]] == numbers[pairs[:, 1]]]
+    keep = np.ones(len(mat_atoms), dtype=bool)
+    keep[pairs[:, 1]] = False  # query_pairs returns i < j, so originals are kept
+    return mat_atoms.get_masses()[keep].sum() * atomic_mass * 1000
+
+
 def compute_void_volume(dgrid, probe_radius=None, mat_atoms=None):
     """
     Compute the accessible volume based on the distance grid and probe radius.
@@ -6989,7 +7033,7 @@ def compute_void_volume(dgrid, probe_radius=None, mat_atoms=None):
     voxel_volume = mat_atoms.get_volume() / dgrid.size  # this is in A^3
     void_volume = np.sum(dgrid > probe_radius) * voxel_volume  # this is in A^3
     void_volume_cc_cc = void_volume / mat_atoms.get_volume()  # this is in A^3/A^3
-    mass_g = mat_atoms.get_masses().sum() * _amu * 1000  # this is in g
+    mass_g = unit_cell_mass_g(mat_atoms)  # this is in g
     void_volume_cc_g = void_volume * 1e-24 / mass_g  # this is in cm^3/g
     
     return {
@@ -7026,7 +7070,7 @@ def compute_surface_area(dgrid, probe_radius=None, mat_atoms=None):
     from .visualize import get_isosurface_mesh
     # import mofography as mgr
     isosurface_mesh = get_isosurface_mesh(dgrid, probe_radius, mat_atoms)
-    mass_g = mat_atoms.get_masses().sum() * _amu * 1000  # this is in grams
+    mass_g = unit_cell_mass_g(mat_atoms)  # this is in grams
     sa_m2g = isosurface_mesh.area_faces.sum() * 1e-20 / mass_g
     
     return sa_m2g
@@ -9185,7 +9229,7 @@ def compute_point_probe_reference(results_dict, mat_atoms):
     pbc_groups = normalize_pbc_groups_by_regions_pbc(pbc_groups, regions, regions_pbc)
 
     # Calculate mass for normalization
-    mass_g = mat_atoms.get_masses().sum() * _amu * 1000  # grams
+    mass_g = unit_cell_mass_g(mat_atoms)  # grams
 
     # Calculate voxel volume
     voxel_volume = mat_atoms.get_volume() / distance_grid.size  # Å³
@@ -9277,7 +9321,7 @@ def compute_surface_area_mesh(
         probe_radius = vdw_radii[2]  # helium radius
 
     # Calculate mass for normalization
-    mass_g = mat_atoms.get_masses().sum() * _amu * 1000  # grams
+    mass_g = unit_cell_mass_g(mat_atoms)  # grams
 
     # Step 1: Compute total surface area of entire structure
     # Check if probe radius is feasible for surface area calculation
@@ -9611,7 +9655,7 @@ def compute_surface_area_mc(
         probe_radius = vdw_radii[2]  # helium radius
 
     # Calculate mass for normalization
-    mass_g = mat_atoms.get_masses().sum() * _amu * 1000  # grams
+    mass_g = unit_cell_mass_g(mat_atoms)  # grams
 
     from .percolation_results import get_percolation_history
 
@@ -9829,7 +9873,7 @@ def compute_void_volume_from_results(
 
     # Calculate voxel volume and mass
     voxel_volume = mat_atoms.get_volume() / distance_grid.size  # Å³
-    mass_g = mat_atoms.get_masses().sum() * _amu * 1000  # grams
+    mass_g = unit_cell_mass_g(mat_atoms)  # grams
 
     # Step 1: Compute total void volume of entire structure
     # Check if probe radius is feasible for void volume calculation
