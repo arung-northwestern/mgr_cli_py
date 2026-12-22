@@ -1569,9 +1569,9 @@ def _compute_pld_analysis(
         conn for conn in connections_prepared if np.all(np.isin(conn[0], unique_regions))
     ]
 
-    # Percolation history must use the same filtered graph as SA/Vol (not the raw segmentation graph).
+    # Winding percolation needs the full periodic pore graph, as PLD and SA/Vol use. The filtered
+    # connections lack the edges that leave the cell; they are only for drawing.
     percolation_input = dict(analysis_results)
-    percolation_input["connections"] = connections_filtered
     percolation_history, pld_locations, final_clusters = mgr.winding_percolation.compute_percolation_history_winding(
         percolation_input,
         step=0.05,

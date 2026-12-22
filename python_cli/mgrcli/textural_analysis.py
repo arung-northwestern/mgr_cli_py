@@ -66,8 +66,9 @@ def compute_pld_analysis_full(
     connections_filtered = [
         c for c in connections_prepared if np.all(np.isin(c[0], unique_regions))
     ]
+    # Winding percolation needs the full periodic pore graph, as PLD and SA/Vol use. The filtered
+    # connections lack the edges that leave the cell; they are only for drawing.
     percolation_input = dict(segmentation_results)
-    percolation_input["connections"] = connections_filtered
 
     method = str(accessibility_method).lower()
     if method == "lattice":
