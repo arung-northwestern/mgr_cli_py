@@ -43,6 +43,52 @@ def _import_mgr_module():
     return _mgr
 
 
+def _object_array(items) -> "np.ndarray":
+    """One-dimensional object array, whatever the shapes of its items."""
+    out = np.empty(len(items), dtype=object)
+    for i, item in enumerate(items):
+        out[i] = item
+    return out
+
+
+def pack_connections(connections) -> Dict[str, Any]:
+    """Connections as arrays for an NPZ file.
+
+    Two regions can share several windows, so the centers and radii of each
+    connection have their own length and are kept as object arrays.
+    """
+    return {
+        'regions': np.array([conn[0] for conn in connections]),
+        'is_periodic': np.array([conn[1] for conn in connections]),
+        'connection_type': np.array([conn[2] for conn in connections]),
+        'centers': _object_array([np.asarray(conn[3]) for conn in connections]),
+        'radii': _object_array([np.asarray(conn[4]) for conn in connections]),
+    }
+
+
+def unpack_connections(packed: Dict[str, Any]) -> list:
+    """The list of connection tuples that `pack_connections` was given.
+
+    Files from older versions hold flattened centers; they are reshaped to (n, 3).
+    """
+    return [
+        (
+            np.asarray(regions),
+            bool(periodic),
+            str(kind),
+            np.asarray(centers).reshape(-1, 3),
+            np.asarray(radii),
+        )
+        for regions, periodic, kind, centers, radii in zip(
+            packed['regions'],
+            packed['is_periodic'],
+            packed['connection_type'],
+            packed['centers'],
+            packed['radii'],
+        )
+    ]
+
+
 class _MgrProxy:
     """Attribute proxy that imports mgr only on first use."""
 
@@ -2785,15 +2831,7 @@ Notes:
             # that aren't directly numpy-compatible
             if (isinstance(value, list) and len(value) > 0 and
                 isinstance(value[0], tuple) and key == 'connections'):
-                # Convert connections to a dictionary format that's numpy-friendly
-                connections_dict = {
-                    'regions': np.array([conn[0] for conn in value]),
-                    'is_periodic': np.array([conn[1] for conn in value]),
-                    'connection_type': np.array([conn[2] for conn in value]),
-                    'centers': np.array([conn[3].flatten() for conn in value]),
-                    'radii': np.array([conn[4].flatten() for conn in value])
-                }
-                save_dict[key] = connections_dict
+                save_dict[key] = pack_connections(value)
             elif key == 'rag_clustered':
                 # Special handling for NetworkX graphs - preserve the graph object
                 # NetworkX graphs can't be directly saved to numpy, so we pickle them
@@ -2921,6 +2959,10 @@ Notes:
                 if isinstance(value, np.ndarray):
                     if value.dtype == object and value.size == 1:
                         loaded_value = value.item()
+
+                        if key == 'connections' and isinstance(loaded_value, dict):
+                            data[key] = unpack_connections(loaded_value)
+                            continue
 
                         # Special handling for NetworkX graphs
                         if key == 'rag_clustered':
