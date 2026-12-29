@@ -636,11 +636,35 @@ fn cluster_points(points: &[WindowPoint], distance_threshold: f64) -> Vec<Vec<us
     let mut uf = UnionFind::new(n);
     
     // Connect points within distance threshold
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if euclidean_distance(&points[i].coord, &points[j].coord) < distance_threshold {
-                uf.union(i, j);
+    let mut connect = |i: usize, j: usize| {
+        if euclidean_distance(&points[i].coord, &points[j].coord) < distance_threshold {
+            uf.union(i, j);
+        }
+    };
+    if n <= 200 || distance_threshold.is_nan() || distance_threshold <= 0.0 {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                connect(i, j);
             }
+        }
+    } else {
+        // All pairs take minutes for a window of 100,000 points. Sort the points into
+        // boxes a little wider than the threshold: only neighbouring boxes can be close.
+        let mut boxes: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+        for (i, point) in points.iter().enumerate() {
+            let [x, y, z] = point
+                .coord
+                .map(|c| (c / (1.001 * distance_threshold)).floor() as i64);
+            for a in -1..=1 {
+                for b in -1..=1 {
+                    for c in -1..=1 {
+                        for &j in boxes.get(&[x + a, y + b, z + c]).into_iter().flatten() {
+                            connect(j, i);
+                        }
+                    }
+                }
+            }
+            boxes.entry([x, y, z]).or_default().push(i);
         }
     }
     
